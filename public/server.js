@@ -1,291 +1,199 @@
-// Golden Destiny - ONE server for: accounts + cloud saves + multiplayer rooms (WebSocket) + the game page.
-// Drop-in replacement for auth/server.js.  Needs: npm install express ws   (Node 18+)
-// Run:  ACCOUNTS_DIR=./data PORT=8787 node server.js
 'use strict';
-const express = require('express');
-const http = require('http');
-const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
+/* Golden Destiny 2D - game server (accounts + cloud save + multiplayer rooms)
+   Run:  npm install ws && node server.js        (PORT env var, default 8080)
+   Put the game file next to this script as index.html - the server serves it and tells it to use this server. */
+const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
-const PORT = process.env.PORT || 8787;
-const DIR_WANTED = process.env.ACCOUNTS_DIR || path.join(__dirname, 'data');
-const SESSION_DAYS = 30;
-const MAX_FAILS = 5, LOCK_MS = 15 * 60 * 1000;
-const USER_RE = /^[A-Za-z0-9_]{3,16}$/;
-const MAX_SAVE_BYTES = 512 * 1024;
-const MAX_LEVEL = 850;
-let DIR = DIR_WANTED, TEMP_STORAGE = false;
-try { fs.mkdirSync(path.join(DIR, 'saves'), { recursive: true }); }
-catch (e) { // e.g. Render without a Disk: keep the service alive, but warn loudly (data is lost on restart)
-  DIR = path.join(require('os').tmpdir(), 'gd-data'); TEMP_STORAGE = true;
-  fs.mkdirSync(path.join(DIR, 'saves'), { recursive: true });
-  console.warn('WARNING: cannot write to ' + DIR_WANTED + ' (' + e.code + '). Using TEMPORARY storage ' + DIR + ' - accounts and saves will be LOST on restart. Add a Render Disk and set ACCOUNTS_DIR to its mount path.');
-}
+const PORT = +process.env.PORT || 8080;
+const DATA = process.env.DATA_DIR || path.join(__dirname, 'data');
+const MAX_PLAYERS = +process.env.MAX_PLAYERS || 8;
+const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';        // same alphabet as the client's room-code check
+const ROOM_RE = /^[A-HJ-NP-Z2-9]{5}$/;
+fs.mkdirSync(DATA, { recursive: true });
 
-/* ====================== accounts + cloud saves ====================== */
-const fileOf = n => path.join(DIR, n + '.json');
-function load(n, def) { try { return JSON.parse(fs.readFileSync(fileOf(n), 'utf8')); } catch { return def; } }
-function store(n, obj) { const t = fileOf(n) + '.tmp'; fs.writeFileSync(t, JSON.stringify(obj)); fs.renameSync(t, fileOf(n)); }
-let users = load('users', {});
-let sessions = load('sessions', {});
+/* ---------------- accounts + saves (JSON files) ---------------- */
+const USERS_F = path.join(DATA, 'users.json');
+let users = {}; try { users = JSON.parse(fs.readFileSync(USERS_F, 'utf8')); } catch (e) {}
+let saveT = null;
+const persist = () => { clearTimeout(saveT); saveT = setTimeout(() => { fs.writeFile(USERS_F + '.tmp', JSON.stringify(users), err => { if (!err) fs.rename(USERS_F + '.tmp', USERS_F, () => {}); }); }, 300); };
+const tokens = new Map();                                      // token -> username
+for (const u of Object.keys(users)) for (const t of users[u].tokens || []) tokens.set(t, u);
+const hashPw = (pw, salt) => crypto.scryptSync(pw, salt, 32).toString('hex');
+const newToken = u => { const t = crypto.randomBytes(24).toString('hex'); tokens.set(t, u); (users[u].tokens = users[u].tokens || []).push(t); if (users[u].tokens.length > 5) tokens.delete(users[u].tokens.shift()); persist(); return t; };
+const userOf = req => { const m = /^Bearer (\w+)$/.exec(req.headers.authorization || ''); return m && tokens.get(m[1]) || null; };
 
-const hashPw = (pw, salt) => crypto.scryptSync(pw, salt, 64, { N: 16384, r: 8, p: 1 }).toString('hex');
-function checkPw(pw, u) {
-  const h = Buffer.from(hashPw(pw, u.salt), 'hex'), want = Buffer.from(u.hash, 'hex');
-  return h.length === want.length && crypto.timingSafeEqual(h, want);
-}
-const rand = (n = 32) => crypto.randomBytes(n).toString('hex');
+function cors(res) { res.setHeader('Access-Control-Allow-Origin', '*'); res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization'); res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,OPTIONS'); }
+const json = (res, code, o) => { cors(res); res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
+function body(req, limit) { return new Promise((ok, no) => { let n = 0; const b = []; req.on('data', c => { n += c.length; if (n > limit) { no(new Error('big')); req.destroy(); } else b.push(c); }); req.on('end', () => { try { ok(JSON.parse(Buffer.concat(b).toString() || '{}')); } catch (e) { no(e); } }); req.on('error', no); }); }
+const clientIp = req => String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+const attempts = new Map();                                    // ip -> [count, resetAt]  (login brute-force limit)
+function limited(ip) { const now = Date.now(), a = attempts.get(ip); if (!a || a[1] < now) { attempts.set(ip, [1, now + 60000]); return false; } return ++a[0] > 20; }
 
-const fails = new Map();
-const locked = key => { const f = fails.get(key); return f && f.until > Date.now(); };
-function failed(key) {
-  const f = fails.get(key) || { n: 0, until: 0 };
-  f.n++; if (f.n >= MAX_FAILS) { f.until = Date.now() + LOCK_MS; f.n = 0; }
-  fails.set(key, f);
-}
-
-function validSave(s) {
-  if (!s || typeof s !== 'object' || Array.isArray(s)) return 'not an object';
-  if (!Number.isInteger(s.lv) || s.lv < 1 || s.lv > MAX_LEVEL) return 'bad level';
-  if (typeof s.money !== 'number' || !Number.isFinite(s.money) || s.money < 0 || s.money > 1e12) return 'bad money';
-  if (s.aw && typeof s.aw === 'object') for (const k of Object.keys(s.aw)) {
-    const a = s.aw[k]; if (!a || !Number.isInteger(a.s) || a.s < 0 || a.s > 7) return 'bad awakening stage';
-  }
-  for (const arr of [s.acc, s.accEq, s.fInv, s.wps]) {
-    if (arr !== undefined && (!Array.isArray(arr) || arr.length > 500 || arr.some(x => x !== null && typeof x !== 'string'))) return 'bad list';
-  }
-  return null;
-}
-
-function sessionUser(req) {
-  const h = req.headers.authorization || '';
-  return tokenUser(h.startsWith('Bearer ') ? h.slice(7) : '');
-}
-function tokenUser(tok) {
-  const s = typeof tok === 'string' ? sessions[tok] : null;
-  return s && s.exp > Date.now() ? s.uid : null;
-}
-function newSession(uid) {
-  const tok = rand(32);
-  sessions[tok] = { uid, exp: Date.now() + SESSION_DAYS * 864e5 };
-  store('sessions', sessions);
-  return tok;
-}
-const userByUid = uid => Object.values(users).find(u => u.id === uid);
-
-const app = express();
-app.disable('x-powered-by');
-app.set('trust proxy', 1); // Render sits behind a proxy: req.ip = real client
-app.use(express.json({ limit: MAX_SAVE_BYTES }));
-app.use((req, res, next) => {
-  res.set('Access-Control-Allow-Origin', '*');
-  res.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-  res.set('Access-Control-Allow-Methods', 'GET,PUT,POST,OPTIONS');
-  if (req.method === 'OPTIONS') return res.sendStatus(204);
-  next();
-});
-app.get('/health', (req, res) => res.send(TEMP_STORAGE ? 'ok - WARNING: temporary storage, accounts will be lost on restart' : 'ok'));
-
-app.post('/api/register', (req, res) => {
-  const username = String(req.body.username || ''), password = String(req.body.password || '');
-  if (!USER_RE.test(username)) return res.status(400).json({ error: 'ชื่อผู้ใช้ 3-16 ตัว (a-z, 0-9, _)' });
-  if (password.length < 8 || password.length > 128) return res.status(400).json({ error: 'รหัสผ่านอย่างน้อย 8 ตัว' });
-  const key = username.toLowerCase();
-  if (users[key]) return res.status(409).json({ error: 'ชื่อนี้ถูกใช้แล้ว' });
-  const salt = rand(16), recovery = rand(10), id = rand(12);
-  users[key] = { id, username, salt, hash: hashPw(password, salt), rhash: hashPw(recovery, salt), created: Date.now() };
-  store('users', users);
-  res.json({ token: newSession(id), recoveryCode: recovery, note: 'เก็บรหัสกู้คืนนี้ไว้ จะแสดงเพียงครั้งเดียว' });
-});
-
-app.post('/api/login', (req, res) => {
-  const username = String(req.body.username || '').toLowerCase(), password = String(req.body.password || '');
-  const ipKey = 'ip:' + req.ip, userKey = 'user:' + username;
-  if (locked(ipKey) || locked(userKey)) return res.status(429).json({ error: 'ลองหลายครั้งเกินไป รอ 15 นาทีแล้วลองใหม่' });
-  const u = users[username];
-  if (!u || !checkPw(password, u)) {
-    failed(ipKey); failed(userKey);
-    return res.status(401).json({ error: 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง' });
-  }
-  fails.delete(userKey);
-  res.json({ token: newSession(u.id), username: u.username });
-});
-
-app.post('/api/logout', (req, res) => {
-  const tok = (req.headers.authorization || '').slice(7);
-  if (sessions[tok]) { delete sessions[tok]; store('sessions', sessions); }
-  res.json({ ok: true });
-});
-
-app.post('/api/recover', (req, res) => {
-  const username = String(req.body.username || '').toLowerCase(), code = String(req.body.recoveryCode || '');
-  const newPw = String(req.body.newPassword || '');
-  const key = 'recover:' + req.ip;
-  if (locked(key)) return res.status(429).json({ error: 'ลองหลายครั้งเกินไป' });
-  const u = users[username];
-  if (!u || newPw.length < 8 || !checkPw(code, { salt: u.salt, hash: u.rhash })) {
-    failed(key); return res.status(401).json({ error: 'ข้อมูลกู้คืนไม่ถูกต้อง' });
-  }
-  const salt = rand(16), recovery = rand(10);
-  u.salt = salt; u.hash = hashPw(newPw, salt); u.rhash = hashPw(recovery, salt);
-  for (const t of Object.keys(sessions)) if (sessions[t].uid === u.id) delete sessions[t];
-  store('users', users); store('sessions', sessions);
-  res.json({ ok: true, recoveryCode: recovery, note: 'รหัสกู้คืนใหม่ เก็บไว้ให้ดี' });
-});
-
-app.get('/api/me', (req, res) => {
-  const uid = sessionUser(req); if (!uid) return res.status(401).json({ error: 'ยังไม่ได้เข้าสู่ระบบ' });
-  res.json({ username: userByUid(uid).username });
-});
-
-app.get('/api/save', (req, res) => {
-  const uid = sessionUser(req); if (!uid) return res.status(401).json({ error: 'ต้องเข้าสู่ระบบ' });
-  const f = path.join(DIR, 'saves', uid + '.json');
-  if (!fs.existsSync(f)) return res.status(404).json({ error: 'no save' });
-  res.json(JSON.parse(fs.readFileSync(f, 'utf8')));
-});
-
-app.put('/api/save', (req, res) => {
-  const uid = sessionUser(req); if (!uid) return res.status(401).json({ error: 'ต้องเข้าสู่ระบบ' });
-  const data = req.body && req.body.data;
-  const err = validSave(data); if (err) return res.status(400).json({ error: 'invalid save: ' + err });
-  const rec = { updated: Date.now(), v: 1, data };
-  const f = path.join(DIR, 'saves', uid + '.json'), t = f + '.tmp';
-  fs.writeFileSync(t, JSON.stringify(rec)); fs.renameSync(t, f);
-  res.json({ ok: true, updated: rec.updated });
-});
-
-setInterval(() => {
-  let changed = false;
-  for (const t of Object.keys(sessions)) if (sessions[t].exp < Date.now()) { delete sessions[t]; changed = true; }
-  if (changed) store('sessions', sessions);
-  const now = Date.now(); for (const [k, f] of fails) if (f.until && f.until < now) fails.delete(k);
-}, 3600e3).unref();
-
-/* ====================== serve the game page (optional) ====================== */
-// Put the game file at  public/index.html  (next to this file or one folder up) and open the Render URL.
-for (const d of [path.join(__dirname, 'public'), path.join(__dirname, '..', 'public')]) {
-  if (fs.existsSync(d)) { app.use(express.static(d)); console.log('Serving game files from', d); break; }
-}
-
-/* ====================== multiplayer rooms (WebSocket /ws) ====================== */
-const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 8192 });
-
-const ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const CODE_RE = /^[A-HJ-NP-Z2-9]{5}$/;
-const RID_RE = /^[a-f0-9]{16}$/;
-const MAX_PLAYERS = 6, MAX_ROOMS = 500, EMPTY_GRACE_MS = 120000;
-const rooms = new Map(); // code -> { players: Map<ws, {pid,key,name,isl,lv,look}>, killTimer }
-
-const clampN = (v, lim) => { const n = Number(v); return Number.isFinite(n) ? Math.max(-lim, Math.min(lim, n)) : 0; };
-const cleanText = (v, max) => String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
-const send = (ws, d) => { if (ws.readyState === 1) ws.send(JSON.stringify(d)); };
-const broadcast = (room, d, except) => { for (const w of room.players.keys()) if (w !== except) send(w, d); };
-function newCode() {
-  let c;
-  do { c = ''; for (const b of crypto.randomBytes(5)) c += ALPHA[b % ALPHA.length]; } while (rooms.has(c));
-  return c;
-}
-function pub(p) { return { pid: p.pid, name: p.name, isl: p.isl, lv: p.lv, look: p.look }; }
-
-function leave(ws) {
-  const code = ws.room; if (!code) return;
-  ws.room = null;
-  const room = rooms.get(code); if (!room) return;
-  const p = room.players.get(ws); if (!p) return;
-  room.players.delete(ws);
-  broadcast(room, { t: 'leave', pid: p.pid, name: p.name });
-  if (room.players.size === 0) { // keep an empty room briefly so a dropped connection can come back
-    room.killTimer = setTimeout(() => { if (room.players.size === 0) rooms.delete(code); }, EMPTY_GRACE_MS);
-    room.killTimer.unref();
-  }
-}
-
-function handleJoin(ws, m, isCreate) {
-  const name = cleanText(m.name, 16) || 'Hero';
-  const rid = typeof m.rid === 'string' && RID_RE.test(m.rid) ? m.rid : null;
-  const acct = tokenUser(m.token);
-  const key = acct ? 'a:' + acct : rid ? 'g:' + rid : null;
-  let look = {};
-  try { if (m.look && typeof m.look === 'object' && JSON.stringify(m.look).length <= 1500) look = m.look; } catch {}
-
-  let code;
-  if (isCreate) {
-    if (rooms.size >= MAX_ROOMS) return send(ws, { t: 'err', msg: 'Server is busy, try again later' });
-    code = newCode(); rooms.set(code, { players: new Map(), killTimer: null });
-  } else {
-    code = cleanText(m.room, 5).toUpperCase();
-    if (!CODE_RE.test(code)) return send(ws, { t: 'err', msg: 'Room not found' });
-  }
-  const room = rooms.get(code);
-  if (!room) return send(ws, { t: 'err', msg: 'Room not found' });
-
-  if (ws.room && ws.room !== code) leave(ws);
-  if (room.killTimer) { clearTimeout(room.killTimer); room.killTimer = null; }
-
-  if (key) for (const [old, p] of room.players) { // same account / same device reconnecting: replace the old connection
-    if (p.key === key && old !== ws) {
-      room.players.delete(old); old.room = null;
-      send(old, { t: 'err', msg: 'Joined from another tab or device' });
-      old.close();
-      broadcast(room, { t: 'leave', pid: p.pid, name: p.name }, ws);
-      break;
+async function api(req, res, url) {
+  if (req.method === 'OPTIONS') { cors(res); res.writeHead(204); return res.end(); }
+  try {
+    if (url === '/api/register' && req.method === 'POST') {
+      if (limited(clientIp(req))) return json(res, 429, { error: 'ลองใหม่ภายหลัง' });
+      let { username, password } = await body(req, 2048); username = String(username || '').trim().toLowerCase();
+      if (typeof username !== 'string' || !/^[a-z0-9_]{3,20}$/.test(username)) return json(res, 400, { error: 'ชื่อผู้ใช้ต้องเป็น a-z 0-9 _ ยาว 3-20 ตัว' });
+      if (typeof password !== 'string' || password.length < 8 || password.length > 100) return json(res, 400, { error: 'รหัสผ่านต้องยาวอย่างน้อย 8 ตัว' });
+      if (users[username]) return json(res, 409, { error: 'ชื่อผู้ใช้นี้ถูกใช้แล้ว' });
+      const salt = crypto.randomBytes(16).toString('hex'), rec = crypto.randomBytes(8).toString('hex').toUpperCase().match(/.{4}/g).join('-');
+      users[username] = { salt, hash: hashPw(password, salt), recovery: hashPw(rec, salt), tokens: [], save: null };
+      return json(res, 200, { token: newToken(username), recoveryCode: rec });
     }
-  }
-  if (!room.players.has(ws) && room.players.size >= MAX_PLAYERS) return send(ws, { t: 'err', msg: 'Room is full (max ' + MAX_PLAYERS + ')' });
-
-  const me = { pid: ws.pid, key, name, isl: 0, lv: 1, look };
-  room.players.set(ws, me); ws.room = code;
-  send(ws, { t: 'joined', room: code, you: ws.pid, players: [...room.players.values()].map(pub) });
-  broadcast(room, { t: 'join', player: pub(me) }, ws);
-}
-
-wss.on('connection', ws => {
-  ws.room = null; ws.isAlive = true; ws.pid = rand(4);
-  ws.chatT = []; ws.stWin = 0; ws.stN = 0;
-  ws.on('pong', () => { ws.isAlive = true; });
-  ws.on('error', () => {});
-  ws.on('message', raw => {
-    let m; try { m = JSON.parse(raw); } catch { return; }
-    if (!m || typeof m !== 'object') return;
-    switch (m.t) {
-      case 'create': return handleJoin(ws, m, true);
-      case 'join': return handleJoin(ws, m, false);
-      case 'leave': return leave(ws);
-      case 'ping': return send(ws, { t: 'pong' });
-      case 'chat': {
-        const room = ws.room && rooms.get(ws.room), p = room && room.players.get(ws);
-        if (!p) return;
-        const text = cleanText(m.text, 120); if (!text) return;
-        const now = Date.now(); ws.chatT = ws.chatT.filter(t => now - t < 6000);
-        if (ws.chatT.length >= 5) return send(ws, { t: 'err', msg: 'Slow down!' });
-        ws.chatT.push(now);
-        return broadcast(room, { t: 'chat', pid: p.pid, name: p.name, text });
-      }
-      case 'st': {
-        const room = ws.room && rooms.get(ws.room), p = room && room.players.get(ws);
-        if (!p) return;
-        const now = Date.now(); if (now - ws.stWin > 1000) { ws.stWin = now; ws.stN = 0; }
-        if (++ws.stN > 20) return; // max 20 updates / second
-        p.isl = Math.max(0, Math.min(40, m.isl | 0)); p.lv = Math.max(0, Math.min(MAX_LEVEL, m.lv | 0));
-        const mhp = Math.max(0, clampN(m.mhp, 1e9));
-        return broadcast(room, {
-          t: 'st', pid: p.pid, x: clampN(m.x, 1e5), y: clampN(m.y, 1e5), d: m.d < 0 ? -1 : 1,
-          hp: Math.min(clampN(m.hp, 1e9), mhp), mhp, pose: cleanText(m.pose, 12), isl: p.isl, lv: p.lv, fly: m.fly ? 1 : 0,
-        }, ws);
+    if (url === '/api/login' && req.method === 'POST') {
+      if (limited(clientIp(req))) return json(res, 429, { error: 'ลองใหม่ภายหลัง' });
+      let { username, password } = await body(req, 2048); username = String(username || '').trim().toLowerCase(); const u = users[username];
+      if (!u || typeof password !== 'string' || !crypto.timingSafeEqual(Buffer.from(hashPw(password, u.salt)), Buffer.from(u.hash))) return json(res, 401, { error: 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง' });
+      return json(res, 200, { token: newToken(username) });
+    }
+    const who = userOf(req);
+    if (url === '/api/me') return who ? json(res, 200, { username: who }) : json(res, 401, { error: 'unauthorized' });
+    if (url === '/api/save') {
+      if (!who) return json(res, 401, { error: 'unauthorized' });
+      if (req.method === 'GET') return users[who].save ? json(res, 200, { data: users[who].save }) : json(res, 404, { error: 'no save' });
+      if (req.method === 'PUT') {
+        const { data } = await body(req, 3e6);
+        if (!data || typeof data !== 'object' || Array.isArray(data)) return json(res, 400, { error: 'bad save' });
+        users[who].save = data; persist(); return json(res, 200, { ok: true });
       }
     }
+    json(res, 404, { error: 'not found' });
+  } catch (e) { console.error('api error', url, e && e.message); json(res, 400, { error: 'bad request' }); }
+}
+
+/* ---------------- static game page ---------------- */
+const GAME = path.join(__dirname, 'index.html');
+function page(req, res) {
+  fs.readFile(GAME, 'utf8', (err, html) => {
+    if (err) { res.writeHead(404, { 'Content-Type': 'text/plain' }); return res.end('Put the game file next to server.js as index.html'); }
+    const first = v => String(v || '').split(',')[0].trim();       // proxies may send "https,http" / "a.com,b.com"
+    const proto = /^https?$/.test(first(req.headers['x-forwarded-proto'])) ? first(req.headers['x-forwarded-proto']) : 'http';
+    const origin = proto + '://' + (first(req.headers['x-forwarded-host']) || req.headers.host);
+    html = html.replace('<head>', '<head><script>window.GD_SERVER=' + JSON.stringify(origin) + '</script>');
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }); res.end(html);
   });
-  ws.on('close', () => leave(ws));
+}
+
+const server = http.createServer((req, res) => {
+  const url = req.url.split('?')[0];
+  if (url.startsWith('/api/')) return api(req, res, url);
+  if (url === '/health') { res.writeHead(200); return res.end('ok'); }
+  if (url === '/' || url === '/index.html') return page(req, res);
+  res.writeHead(404); res.end();
 });
 
-const heartbeat = setInterval(() => {
-  for (const ws of wss.clients) { if (ws.isAlive === false) { ws.terminate(); continue; } ws.isAlive = false; ws.ping(); }
-}, 15000);
-heartbeat.unref();
+/* ---------------- multiplayer rooms ---------------- */
+const rooms = new Map();                                       // code -> {code, players:Map(pid->p), hp:Map("isl|key"->[hp,mhp]), quickOk}
+const byRid = new Map();                                       // identity -> p  (one live connection per account/device)
+let pidSeq = 0;
+const txt = (v, n) => String(v == null ? '' : v).replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, n);
+const send = (p, o) => { if (p.ws.readyState === 1) { try { p.ws.send(JSON.stringify(o)); } catch (e) {} } };
+const toAll = (r, o, except, isl) => { for (const p of r.players.values()) if (p !== except && (isl === undefined || p.isl === isl)) send(p, o); };
+const pub = p => ({ pid: p.pid, name: p.name, isl: p.isl, lv: p.lv, look: p.look });
+function newCode() { for (;;) { let c = ''; for (let i = 0; i < 5; i++) c += ROOM_CHARS[crypto.randomInt(ROOM_CHARS.length)]; if (!rooms.has(c)) return c; } }
 
-if (require.main === module) server.listen(PORT, () => console.log('Golden Destiny server on port ' + PORT));
-module.exports = { app, server, validSave };
+/* host of an island = the room creator while he is on that island, otherwise the oldest player there.
+   Every player learns host + head-count of the island he is on. */
+function hostOf(r, isl) {
+  const c = r.players.get(r.creator); if (c && c.isl === isl) return c;
+  return [...r.players.values()].filter(q => q.isl === isl).sort((a, b) => a.joined - b.joined)[0];
+}
+function announceHosts(r, only) {
+  const isls = new Set([...r.players.values()].map(p => p.isl));
+  for (const isl of isls) {
+    if (only !== undefined && only !== isl) continue;
+    const list = [...r.players.values()].filter(p => p.isl === isl), h = hostOf(r, isl), m = { t: 'host', isl, pid: h.pid, n: list.length };
+    list.forEach(p => send(p, m));
+  }
+  for (const k of [...r.hp.keys()]) if (!isls.has(parseInt(k, 10))) r.hp.delete(k);   // island emptied -> its enemies reset
+}
+function leave(p, silent) {
+  const r = p.room; if (!r) return; p.room = null;
+  r.players.delete(p.pid); if (byRid.get(p.id) === p) byRid.delete(p.id);
+  if (!silent) toAll(r, { t: 'leave', pid: p.pid, name: p.name });
+  if (!r.players.size) { rooms.delete(r.code); return; }
+  if (r.creator === p.pid) r.creator = [...r.players.values()].sort((a, b) => a.joined - b.joined)[0].pid;   // host migration
+  announceHosts(r);
+}
+function enter(p, r) {
+  p.room = r; p.joined = Date.now() + (++pidSeq) / 1e6; r.players.set(p.pid, p); if (!r.creator || !r.players.has(r.creator)) r.creator = p.pid;
+  send(p, { t: 'joined', room: r.code, you: p.pid, players: [...r.players.values()].map(pub) });
+  toAll(r, { t: 'join', player: pub(p) }, p); announceHosts(r);
+}
+const fin = (v, lo, hi, d) => { v = +v; return isFinite(v) ? Math.max(lo, Math.min(hi, v)) : d; };
+
+function onMsg(p, m) {
+  const now = Date.now(); if (now - p.win > 1000) { p.win = now; p.cnt = 0; } if (++p.cnt > 120) return;      // flood guard
+  const r = p.room;
+  switch (m.t) {
+    case 'create': case 'join': case 'quick': {
+      if (r) return send(p, { t: 'err', msg: 'Already in a room' });
+      p.name = txt(m.name, 16) || 'Player'; p.look = m.look && typeof m.look === 'object' ? m.look : {};
+      const rid = /^[a-f0-9]{16}$/.test(m.rid || '') ? m.rid : null;
+      let id = rid ? 'd:' + rid : 'c:' + p.pid;
+      if (m.token) { const u = tokens.get(String(m.token)); if (u) id = 'u:' + u; }
+      const old = byRid.get(id);
+      if (old && old !== p) { send(old, { t: 'err', msg: 'You joined from another tab or device' }); leave(old, false); try { old.ws.close(); } catch (e) {} }
+      p.id = id;
+      let room;
+      if (m.t === 'create') { room = { code: newCode(), players: new Map(), hp: new Map() }; rooms.set(room.code, room); }
+      else if (m.t === 'quick') { room = [...rooms.values()].filter(x => x.players.size < MAX_PLAYERS).sort((a, b) => b.players.size - a.players.size)[0]; if (!room) { room = { code: newCode(), players: new Map(), hp: new Map() }; rooms.set(room.code, room); } }
+      else { const c = txt(m.room, 5).toUpperCase(); if (!ROOM_RE.test(c) || !rooms.has(c)) return send(p, { t: 'err', msg: 'Room not found' }); room = rooms.get(c); }
+      if (room.players.size >= MAX_PLAYERS) return send(p, { t: 'err', msg: 'Room is full' });
+      byRid.set(id, p); enter(p, room); return;
+    }
+    case 'leave': return leave(p, false);
+    case 'ping': return send(p, { t: 'pong' });
+  }
+  if (!r) return;
+  switch (m.t) {
+    case 'chat': { const text = txt(m.text, 120); if (text) toAll(r, { t: 'chat', pid: p.pid, name: p.name, text }); return; }
+    case 'st': {
+      const isl = fin(m.isl, 0, 999, 0) | 0, lv = fin(m.lv, 0, 99999, 0) | 0, moved = isl !== p.isl; p.isl = isl; p.lv = lv;
+      toAll(r, { t: 'st', pid: p.pid, x: fin(m.x, -1e6, 1e6, 0), y: fin(m.y, -1e6, 1e6, 0), d: m.d < 0 ? -1 : 1, hp: fin(m.hp, 0, 1e12, 0), mhp: fin(m.mhp, 1, 1e12, 1), pose: txt(m.pose, 240), fly: m.fly ? 1 : 0, isl, lv }, p);
+      if (moved) { announceHosts(r); } return;
+    }
+    /* skill casts: relayed untouched (size-limited) with the sender's id */
+    case 's3': case 's4': case 'sk': { const s = JSON.stringify(m); if (s.length > 700) return; m.pid = p.pid; toAll(r, m, p, p.isl); return; }
+    /* shared enemies: the server owns enemy HP */
+    case 'ed': {
+      const isl = fin(m.isl, 0, 999, 0) | 0, key = txt(m.key, 40); if (isl !== p.isl || !key) return;
+      const d = fin(m.d, -1e12, 1e12, 0); if (!d) return; const rec = r.hp.get(isl + '|' + key);
+      let hp; if (rec) { rec[0] = d > 0 ? Math.max(0, rec[0] - d) : Math.min(rec[1], rec[0] - d); hp = rec[0]; }
+      toAll(r, { t: 'eh', isl, key, d, st: txt(m.st, 8), dx: m.dx < 0 ? -1 : 1, hp }, undefined, isl); return;
+    }
+    case 'es': {
+      const isl = fin(m.isl, 0, 999, 0) | 0; if (isl !== p.isl || !Array.isArray(m.rows)) return;
+      if (hostOf(r, isl) !== p) return;                                         // only the island host's snapshots count
+      const rows = [];
+      for (const w of m.rows.slice(0, 120)) {
+        if (!Array.isArray(w)) continue; const key = txt(w[0], 40), mhp = fin(w[5], 1, 1e12, 1); if (!key) continue;
+        let rec = r.hp.get(isl + '|' + key); if (!rec) { rec = [fin(w[4], 0, mhp, mhp), mhp]; r.hp.set(isl + '|' + key, rec); } rec[1] = mhp;
+        const row = [key, fin(w[1], -1e6, 1e6, 0), fin(w[2], -1e6, 1e6, 0), w[3] < 0 ? -1 : 1, rec[0], mhp];
+        if (w[6] && typeof w[6] === 'object' && JSON.stringify(w[6]).length < 2500) row.push(w[6]);
+        rows.push(row);
+      }
+      toAll(r, { t: 'es', isl, T: fin(m.T, 0, 1e9, 0), rows }, p, isl); return;
+    }
+    /* enemy-attack visuals created on the host (telegraphs, rings, slashes) */
+    case 'ef': {
+      const isl = fin(m.isl, 0, 999, 0) | 0; if (isl !== p.isl || !Array.isArray(m.list) || hostOf(r, isl) !== p) return;
+      const s = JSON.stringify(m); if (s.length > 6000) return; toAll(r, { t: 'ef', isl, list: m.list.slice(0, 40) }, p, isl); return;
+    }
+  }
+}
+
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 256 * 1024 });
+wss.on('connection', ws => {
+  const p = { ws, pid: 'p' + (++pidSeq).toString(36), room: null, name: 'Player', look: {}, isl: 0, lv: 0, id: null, alive: true, win: 0, cnt: 0, joined: 0 };
+  ws.on('pong', () => { p.alive = true; });
+  ws.on('message', d => { let m; try { m = JSON.parse(d); } catch (e) { return; } if (m && typeof m === 'object') { try { onMsg(p, m); } catch (e) { console.error(e); } } });
+  ws.on('close', () => leave(p, false));
+  ws.on('error', () => {});
+});
+setInterval(() => { for (const ws of wss.clients) { const p = ws; if (p._dead) { ws.terminate(); continue; } p._dead = true; ws.ping(); ws.once('pong', () => { p._dead = false; }); } }, 30000);
+
+server.listen(PORT, () => console.log('Golden Destiny server on :' + PORT));
